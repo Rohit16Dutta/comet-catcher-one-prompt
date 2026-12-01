@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Comet Catcher</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07051a; overflow: hidden; touch-action: none; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; height: 100vh; max-width: 100vw; aspect-ratio: 9 / 16; }
+</style>
+</head>
+<body>
+<canvas id="c" width="540" height="960"></canvas>
+<script>
+// Comet Catcher: catch stars, dodge meteors. One file, no libraries.
+const W = 540, H = 960;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.has('autoplay');
+const CAPTURE = params.has('capture');
+
+// Seeded RNG so a capture run is the same every time.
+let seed = Number(params.get('seed') || 7);
+function rnd() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+const rr = (a, b) => a + rnd() * (b - a);
+
+const bgStars = Array.from({ length: 90 }, () => ({ x: rr(0, W), y: rr(0, H), z: rr(0.2, 1) }));
+
+let S; // game state
+function reset() {
+  S = {
+    t: 0, score: 0, best: S ? S.best : 0, combo: 0, comboT: 0, lives: 3,
+    ship: { x: W / 2, y: H - 140, vx: 0, tilt: 0, hurt: 0 },
+    items: [], parts: [], pops: [], spawn: 0, shake: 0, flash: 0,
+    over: false, overT: 0, started: AUTOPLAY || CAPTURE,
+  };
+}
+reset();
+
+// Input: drag, mouse or arrow keys.
+let target = null, keys = {};
+function pointer(e) {
+  const r = cv.getBoundingClientRect();
+  const p = e.touches ? e.touches[0] : e;
+  target = (p.clientX - r.left) / r.width * W;
+  if (!S.started) S.started = true;
+  if (S.over && S.overT > 0.8) reset(), S.started = true;
+}
+cv.addEventListener('pointerdown', pointer);
+cv.addEventListener('pointermove', e => { if (e.buttons || e.pointerType === 'touch') pointer(e); });
+addEventListener('keydown', e => { keys[e.key] = true; if (!S.started) S.started = true; if (S.over && e.key === ' ') reset(), S.started = true; });
+addEventListener('keyup', e => { keys[e.key] = false; });
+
+function burst(x, y, n, hue, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rr(0, Math.PI * 2), v = rr(speed * 0.3, speed);
+    S.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rr(0.4, 0.9), max: 0.9, hue, size: rr(2, 5) });
+  }
+}
+
+// The bot: chase the best star, steer away from meteors close above the ship.
+function botTarget() {
+  const sh = S.ship;
+  let best = null, bestScore = -1e9;
+  for (const it of S.items) {
+    if (it.kind !== 'star' || it.y > sh.y) continue;
+    const tLeft = (sh.y - it.y) / it.vy;
+    const reach = Math.abs(it.x - sh.x) / 620;
+    const s = (it.gold ? 400 : 200) - tLeft * 80 - (reach > tLeft ? 500 : 0);
+    if (s > bestScore) { bestScore = s; best = it; }
+  }
+  let tx = best ? best.x : W / 2 + Math.sin(S.t) * 120;
+  // Score each candidate x by how soon a meteor would reach it; pick the safe one nearest the goal.
+  const danger = x => {
+    let d = 0;
+    for (const it of S.items) {
+      if (it.kind !== 'rock') continue;
+      const dy = sh.y - it.y;
+      if (dy < -40 || dy > 340) continue;
+      const gap = Math.abs(it.x - x) - (it.r * 0.8 + 40);
+      if (gap < 0) d += 1000 - dy;
+    }
+    return d;
+  };
+  let bestX = tx, bestCost = 1e9;
+  for (let x = 40; x <= W - 40; x += 20) {
+    const path = Math.min(x, sh.x) <= Math.max(x, sh.x) ? danger(x) + danger((x + sh.x) / 2) * 0.6 : 0;
+    const cost = path * 10 + Math.abs(x - tx) + Math.abs(x - sh.x) * 0.3;
+    if (cost < bestCost) { bestCost = cost; bestX = x; }
+  }
+  return bestX;
+}
+
+function update(dt) {
+  S.t += dt;
+  for (const b of bgStars) { b.y += (40 + 160 * b.z) * dt * (S.over ? 0.3 : 1); if (b.y > H) b.y -= H, b.x = rr(0, W); }
+  S.shake = Math.max(0, S.shake - dt * 30);
+  S.flash = Math.max(0, S.flash - dt * 2.5);
+  S.ring = Math.max(0, (S.ring || 0) - dt * 1.6);
+  for (const p of S.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.life -= dt; }
+  S.parts = S.parts.filter(p => p.life > 0);
+  for (const p of S.pops) { p.y -= 60 * dt; p.life -= dt; }
+  S.pops = S.pops.filter(p => p.life > 0);
+  if (S.over) { S.overT += dt; if (AUTOPLAY && S.overT > 2.2) { reset(); } return; }
+  if (!S.started) return;
+
+  // Difficulty climbs with time.
+  const level = 1 + S.t / 20;
+  S.spawn -= dt;
+  if (S.spawn <= 0) {
+    S.spawn = Math.max(0.2, 0.5 / level);
+    const rock = rnd() < Math.min(0.42, 0.18 + S.t / 120);
+    const gold = !rock && rnd() < 0.12;
+    S.items.push({
+      kind: rock ? 'rock' : 'star', gold,
+      x: rr(40, W - 40), y: -40,
+      vy: rr(220, 320) * (0.85 + level * 0.15) * (rock ? 1.1 : 1),
+      r: rock ? rr(24, 38) : (gold ? 28 : 22), spin: rr(-3, 3), a: rr(0, 6),
+      seed: Math.floor(rr(0, 1000)),
+    });
+  }
+
+  // Ship movement.
+  const sh = S.ship;
+  if (AUTOPLAY || CAPTURE) target = botTarget();
+  let ax = 0;
+  if (keys.ArrowLeft || keys.a) ax -= 1;
+  if (keys.ArrowRight || keys.d) ax += 1;
+  if (ax) { sh.vx += ax * 3200 * dt; target = null; }
+  else if (target !== null) { sh.vx += (target - sh.x) * 40 * dt - sh.vx * 8 * dt; }
+  sh.vx *= Math.pow(0.02, dt);
+  sh.vx = Math.max(-640, Math.min(640, sh.vx));
+  sh.x = Math.max(30, Math.min(W - 30, sh.x + sh.vx * dt));
+  sh.tilt = sh.vx / 640 * 0.5;
+  sh.hurt = Math.max(0, sh.hurt - dt);
+
+  if (S.comboT > 0) { S.comboT -= dt; if (S.comboT <= 0) S.combo = 0; }
+
+  for (const it of S.items) {
+    it.y += it.vy * dt; it.a += it.spin * dt;
+    const dx = it.x - sh.x, dy = it.y - sh.y;
+    const hitR = it.kind === 'rock' ? it.r * 0.8 + 18 : it.r + 26;
+    if (!it.dead && dx * dx + dy * dy < hitR * hitR) {
+      it.dead = true;
+      if (it.kind === 'star') {
+        S.combo++; S.comboT = 1.6;
+        const mult = Math.min(8, 1 + Math.floor(S.combo / 4));
+        if (S.combo % 4 === 0 && mult > 1) { S.ring = 1; burst(sh.x, sh.y, 30, 50, 520); }
+        const pts = (it.gold ? 50 : 10) * mult;
+        S.score += pts;
+        burst(it.x, it.y, it.gold ? 34 : 18, it.gold ? 45 : 190, 360);
+        S.pops.push({ x: it.x, y: it.y - 20, text: '+' + pts + (mult > 1 ? '  x' + mult : ''), life: 0.8, gold: it.gold });
+      } else if (sh.hurt <= 0) {
+        S.lives--; S.combo = 0; S.comboT = 0; sh.hurt = 1.2;
+        S.shake = 14; S.flash = 1;
+        burst(it.x, it.y, 40, 14, 480);
+        if (S.lives <= 0) { S.over = true; S.overT = 0; S.best = Math.max(S.best, S.score); burst(sh.x, sh.y, 80, 330, 600); }
+      }
+    }
+  }
+  S.items = S.items.filter(it => !it.dead && it.y < H + 60);
+}
+
+function drawStar(x, y, r, a, gold) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(a);
+  ctx.shadowColor = gold ? '#ffcc33' : '#5ff0ff'; ctx.shadowBlur = 24;
+  ctx.fillStyle = gold ? '#ffd84a' : '#8ff6ff';
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 ? r * 0.45 : r;
+    const ang = i * Math.PI / 5 - Math.PI / 2;
+    ctx.lineTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawRock(it) {
+  ctx.save(); ctx.translate(it.x, it.y); ctx.rotate(it.a);
+  // flame trail
+  const g = ctx.createLinearGradient(0, -it.r * 3, 0, 0);
+  g.addColorStop(0, 'rgba(255,80,40,0)'); g.addColorStop(1, 'rgba(255,120,50,0.7)');
+  ctx.rotate(-it.a); ctx.fillStyle = g;
+  ctx.beginPath(); ctx.moveTo(-it.r * 0.8, 0); ctx.lineTo(0, -it.r * 3.2); ctx.lineTo(it.r * 0.8, 0); ctx.fill();
+  ctx.rotate(it.a);
+  ctx.fillStyle = '#5a4a5e'; ctx.strokeStyle = '#ff7a4a'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  let s = it.seed;
+  for (let i = 0; i < 9; i++) {
+    s = (s * 9301 + 49297) % 233280;
+    const rad = it.r * (0.78 + (s / 233280) * 0.3), ang = i / 9 * Math.PI * 2;
+    ctx.lineTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+  }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#3d3142';
+  ctx.beginPath(); ctx.arc(it.r * 0.25, -it.r * 0.2, it.r * 0.22, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function drawShip() {
+  const sh = S.ship;
+  if (sh.hurt > 0 && Math.floor(sh.hurt * 12) % 2) return;
+  ctx.save(); ctx.translate(sh.x, sh.y); ctx.rotate(sh.tilt);
+  // engine glow
+  const fl = 18 + Math.sin(S.t * 40) * 6;
+  ctx.fillStyle = '#ff4fd8'; ctx.shadowColor = '#ff4fd8'; ctx.shadowBlur = 30;
+  ctx.beginPath(); ctx.moveTo(-10, 22); ctx.lineTo(0, 22 + fl); ctx.lineTo(10, 22); ctx.fill();
+  // body
+  ctx.shadowColor = '#7af'; ctx.shadowBlur = 20;
+  ctx.fillStyle = '#e9f0ff';
+  ctx.beginPath(); ctx.moveTo(0, -34); ctx.lineTo(26, 22); ctx.lineTo(0, 12); ctx.lineTo(-26, 22); ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0; ctx.fillStyle = '#4b6bff';
+  ctx.beginPath(); ctx.ellipse(0, -6, 7, 12, 0, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+  if (S.shake) ctx.translate(rr(-S.shake, S.shake), rr(-S.shake, S.shake));
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#120a3a'); bg.addColorStop(1, '#05030f');
+  ctx.fillStyle = bg; ctx.fillRect(-20, -20, W + 40, H + 40);
+  for (const b of bgStars) { ctx.fillStyle = `rgba(200,210,255,${b.z * 0.8})`; ctx.fillRect(b.x, b.y, b.z * 2.5, b.z * 2.5 + b.z * 6); }
+
+  for (const it of S.items) it.kind === 'star' ? drawStar(it.x, it.y, it.r, it.a, it.gold) : drawRock(it);
+  if (!S.over) drawShip();
+  for (const p of S.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = `hsl(${p.hue},100%,65%)`;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'center';
+  for (const p of S.pops) {
+    ctx.globalAlpha = Math.min(1, p.life * 2);
+    ctx.font = 'bold 30px system-ui, sans-serif';
+    ctx.fillStyle = p.gold ? '#ffd84a' : '#ffffff';
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  if (S.flash) { ctx.fillStyle = `rgba(255,60,60,${S.flash * 0.35})`; ctx.fillRect(0, 0, W, H); }
+  if (S.ring > 0) {
+    // combo level-up: an expanding gold ring from the ship
+    ctx.strokeStyle = `rgba(255,216,74,${S.ring})`; ctx.lineWidth = 8 * S.ring;
+    ctx.beginPath(); ctx.arc(S.ship.x, S.ship.y, (1 - S.ring) * 420 + 30, 0, 7); ctx.stroke();
+  }
+  ctx.restore();
+
+  // HUD
+  ctx.textAlign = 'left'; ctx.fillStyle = '#fff';
+  ctx.font = 'bold 54px system-ui, sans-serif';
+  ctx.fillText(S.score, 28, H - 40);
+  ctx.textAlign = 'right'; ctx.font = 'bold 34px system-ui, sans-serif';
+  ctx.fillStyle = '#ff6b8b';
+  ctx.fillText('♥'.repeat(Math.max(0, S.lives)), W - 28, H - 46);
+  if (S.combo >= 4) {
+    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd84a';
+    ctx.font = `bold ${36 + Math.min(20, S.combo)}px system-ui, sans-serif`;
+    ctx.fillText('COMBO x' + Math.min(8, 1 + Math.floor(S.combo / 4)), W / 2, H - 46);
+  }
+
+  ctx.textAlign = 'center';
+  if (!S.started) {
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 64px system-ui, sans-serif';
+    ctx.fillText('COMET', W / 2, H / 2 - 60); ctx.fillText('CATCHER', W / 2, H / 2 + 10);
+    ctx.font = '26px system-ui, sans-serif'; ctx.fillStyle = '#aab';
+    ctx.fillText('drag or use ← → to catch stars', W / 2, H / 2 + 80);
+  }
+  if (S.over) {
+    ctx.fillStyle = 'rgba(5,3,15,0.6)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 60px system-ui, sans-serif';
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 30);
+    ctx.font = 'bold 34px system-ui, sans-serif'; ctx.fillStyle = '#ffd84a';
+    ctx.fillText('score ' + S.score + '   best ' + S.best, W / 2, H / 2 + 30);
+    ctx.font = '24px system-ui, sans-serif'; ctx.fillStyle = '#aab';
+    ctx.fillText('tap or press space to play again', W / 2, H / 2 + 80);
+  }
+}
+
+// Capture mode: the page is stepped frame by frame from outside, so a recording is exact.
+window.game = { step(n, dt) { for (let i = 0; i < n; i++) update(dt); draw(); }, state: () => S };
+if (!CAPTURE) {
+  let last = performance.now();
+  (function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    update(dt); draw(); requestAnimationFrame(loop);
+  })(last);
+} else draw();
+</script>
+</body>
+</html>

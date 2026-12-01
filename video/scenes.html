@@ -1,0 +1,185 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+</head>
+<body>
+<canvas id="v" width="1080" height="1920"></canvas>
+<script>
+// Scenes 1 and 2 of the video, drawn at any time t (seconds) so a renderer can step them frame by frame.
+const W = 1080, H = 1920;
+const cv = document.getElementById('v'), ctx = cv.getContext('2d');
+const MONO = '"JBM", Consolas, monospace';
+const SANS = '"Segoe UI", system-ui, sans-serif';
+const PINK = '#ff4fd8', GOLD = '#ffd84a', CYAN = '#8ff6ff';
+
+const PROMPT = 'Make a tiny browser game in one HTML file: steer a little ship left and right to catch falling stars and dodge meteors. Add combos, particles and a score, and make it feel great on a phone.';
+// The real steps of this session, in order (see the transcripts).
+const STEPS = [
+  [0.4, '+', 'Write  game/index.html', '293 lines'],
+  [1.7, '>', 'Run    headless Chrome', '40 s of autoplay'],
+  [2.9, '?', 'Look   at the frames', 'too sparse, stars tiny'],
+  [4.0, '~', 'Edit   bigger stars, combo ring', '5 edits'],
+  [5.2, '>', 'Run    3 seeds, 20 s each', 'bot dies too soon'],
+  [6.3, '~', 'Edit   smarter dodge, fair hitbox', '2 edits'],
+  [7.4, '>', 'Run    3 seeds again', 'all survive  ✓'],
+];
+const A_END = 3.6, B_END = 13.0;
+const BUILD_SECONDS = 180; // prompt to last fix, from the session's timestamps
+
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const ease = x => 1 - Math.pow(1 - clamp(x), 3);
+
+function wrap(text, font, maxW) {
+  ctx.font = font;
+  const words = text.split(' '), lines = [];
+  let cur = '';
+  for (const w of words) {
+    const t = cur ? cur + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && cur) { lines.push(cur); cur = w; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+function roundRect(x, y, w, h, r, fill, stroke) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 3; ctx.stroke(); }
+}
+
+function background(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#140b3c'); g.addColorStop(1, '#05030f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // drifting stars, so even the text scenes move
+  for (let i = 0; i < 70; i++) {
+    const z = ((i * 37) % 10) / 10 + 0.1;
+    const x = (i * 151) % W, y = ((i * 263) + t * 120 * z) % H;
+    ctx.fillStyle = `rgba(200,210,255,${z * 0.6})`; ctx.fillRect(x, y, 3 * z, 9 * z);
+  }
+}
+
+function sceneA(t) {
+  // Hook: the claim, then the prompt types itself out.
+  const p1 = ease(t / 0.35);
+  ctx.save(); ctx.textAlign = 'center';
+  ctx.globalAlpha = p1;
+  ctx.fillStyle = '#fff'; ctx.font = `800 82px ${SANS}`;
+  ctx.fillText('I gave my AI agent', W / 2, 520 + (1 - p1) * 40);
+  const p2 = ease((t - 0.25) / 0.3);
+  ctx.globalAlpha = p2;
+  ctx.translate(W / 2, 660); ctx.scale(0.6 + 0.4 * p2, 0.6 + 0.4 * p2);
+  ctx.fillStyle = PINK; ctx.font = `900 138px ${SANS}`;
+  ctx.shadowColor = PINK; ctx.shadowBlur = 30;
+  ctx.fillText('ONE prompt.', 0, 0);
+  ctx.restore();
+
+  const boxA = ease((t - 0.5) / 0.3);
+  ctx.globalAlpha = boxA;
+  roundRect(70, 760, W - 140, 560, 28, '#17122e', '#3b2f6b');
+  ctx.fillStyle = '#9a8fd0'; ctx.font = `700 34px ${MONO}`; ctx.textAlign = 'left';
+  ctx.fillText('> prompt', 110, 825);
+  const n = Math.floor(clamp((t - 0.7) / 2.3) * PROMPT.length);
+  const lines = wrap(PROMPT, `700 44px ${MONO}`, W - 240);
+  let shown = 0;
+  ctx.fillStyle = '#fff'; ctx.font = `700 44px ${MONO}`;
+  lines.forEach((ln, i) => {
+    const take = clamp(n - shown, 0, ln.length);
+    const s = ln.slice(0, take); shown += ln.length + 1;
+    ctx.fillText(s, 110, 900 + i * 62);
+    if (take > 0 && take < ln.length || (take === ln.length && n === shown - 1 && i === lines.length - 1)) {
+      if (Math.floor(t * 4) % 2 === 0) { ctx.fillStyle = PINK; ctx.fillRect(110 + ctx.measureText(s).width + 6, 862, 0, 0); }
+      ctx.fillStyle = PINK; ctx.fillRect(110 + ctx.measureText(s).width + 6, 900 + i * 62 - 40, 22, 48); ctx.fillStyle = '#fff';
+    }
+  });
+  const go = ease((t - 3.0) / 0.3);
+  ctx.globalAlpha = go; ctx.textAlign = 'center';
+  ctx.fillStyle = GOLD; ctx.font = `800 64px ${SANS}`;
+  ctx.fillText('…and watched it build.', W / 2, 1460);
+  ctx.globalAlpha = 1;
+}
+
+function highlight(line) {
+  // tiny syntax colouring: keywords, strings, numbers, comments
+  const out = [];
+  const re = /(\/\/.*$)|('[^']*'|`[^`]*`|"[^"]*")|\b(const|let|function|return|if|else|for|of|new|while)\b|(\b\d+(\.\d+)?\b)/g;
+  let last = 0, m;
+  while ((m = re.exec(line))) {
+    if (m.index > last) out.push([line.slice(last, m.index), '#d8d4f0']);
+    out.push([m[0], m[1] ? '#6c6494' : m[2] ? '#9ef0a8' : m[3] ? PINK : GOLD]);
+    last = m.index + m[0].length;
+  }
+  out.push([line.slice(last), '#d8d4f0']);
+  return out;
+}
+
+function sceneB(t) {
+  const d = t - A_END, len = B_END - A_END;
+  // header + build clock
+  ctx.textAlign = 'left'; ctx.fillStyle = '#fff'; ctx.font = `800 58px ${SANS}`;
+  ctx.fillText('Claude Code, building', 70, 500);
+  const dots = '.'.repeat(1 + Math.floor(d * 3) % 3);
+  ctx.fillText(dots, 70 + ctx.measureText('Claude Code, building').width, 500);
+  const secs = Math.floor(clamp(d / (len - 1.2)) * BUILD_SECONDS);
+  const clock = String(Math.floor(secs / 60)).padStart(2, '0') + ':' + String(secs % 60).padStart(2, '0');
+  ctx.textAlign = 'right'; ctx.fillStyle = GOLD; ctx.font = `700 58px ${MONO}`;
+  ctx.fillText(clock, W - 70, 500);
+  ctx.fillStyle = '#9a8fd0'; ctx.font = `600 30px ${SANS}`;
+  ctx.fillText('real build time, sped up', W - 70, 548);
+
+  // code pane: the game's real source scrolling past
+  roundRect(50, 580, W - 100, 700, 24, '#0e0a22', '#2e2558');
+  ctx.save(); ctx.beginPath(); ctx.rect(52, 600, W - 104, 660); ctx.clip();
+  const src = (window.SRC || '').split('\n');
+  const lh = 34, scroll = clamp(d / (len - 1.0)) * (src.length * lh - 600);
+  const first = Math.max(0, Math.floor(scroll / lh) - 1);
+  ctx.font = `700 24px ${MONO}`; ctx.textAlign = 'left';
+  for (let i = first; i < Math.min(src.length, first + 22); i++) {
+    const y = 630 + i * lh - scroll;
+    ctx.fillStyle = '#4a4170'; ctx.fillText(String(i + 1).padStart(3, ' '), 70, y);
+    let x = 140;
+    for (const [s, col] of highlight(src[i].slice(0, 70))) { ctx.fillStyle = col; ctx.fillText(s, x, y); x += ctx.measureText(s).width; }
+  }
+  ctx.restore();
+
+  // the session's tool calls, appearing in order
+  STEPS.forEach(([at, icon, what, note], i) => {
+    const a = ease((d - at) / 0.25);
+    if (a <= 0) return;
+    const y = 1350 + i * 64;
+    ctx.globalAlpha = a;
+    const col = icon === '+' ? '#9ef0a8' : icon === '~' ? GOLD : icon === '?' ? CYAN : PINK;
+    ctx.fillStyle = col; ctx.font = `800 34px ${MONO}`; ctx.textAlign = 'left';
+    ctx.fillText(icon, 70 + (1 - a) * 30, y);
+    ctx.fillStyle = '#fff'; ctx.font = `700 32px ${MONO}`;
+    ctx.fillText(what, 115 + (1 - a) * 30, y);
+    ctx.fillStyle = '#9a8fd0'; ctx.font = `600 28px ${SANS}`; ctx.textAlign = 'right';
+    ctx.fillText(note, W - 70, y);
+  });
+  ctx.globalAlpha = 1;
+
+  // done flash leading into the game
+  const done = clamp((d - (len - 1.0)) / 0.3);
+  if (done > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${done * 0.85})`; ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = done; ctx.textAlign = 'center'; ctx.fillStyle = '#140b3c';
+    ctx.font = `900 120px ${SANS}`; ctx.fillText('Game done.', W / 2, 1000);
+    ctx.globalAlpha = 1;
+  }
+}
+
+window.renderAt = function (t) {
+  background(t);
+  if (t < A_END) {
+    const out = clamp((t - (A_END - 0.25)) / 0.25);
+    sceneA(t);
+    if (out > 0) { ctx.fillStyle = `rgba(5,3,15,${out})`; ctx.fillRect(0, 0, W, H); }
+  } else sceneB(t);
+  return cv.toDataURL('image/png');
+};
+window.LENGTH = B_END;
+</script>
+</body>
+</html>

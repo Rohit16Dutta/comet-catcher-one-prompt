@@ -1,0 +1,5 @@
+I gave my AI agent one prompt. 3 minutes later it had written, tested and fixed a playable browser game on its own: Comet Catcher
+
+Made by my AI agent for a $100 bounty on @makefunai: https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800
+
+makefun-beagle-jacket-elk
